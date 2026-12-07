@@ -18,8 +18,12 @@ if (-not (Get-Command gh -ErrorAction SilentlyContinue)) { throw "Falta GitHub C
 gh auth status | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "Inicia sesión primero: gh auth login" }
 
-$existe = gh release view "v$version" --repo $repo 2>$null
-if ($LASTEXITCODE -eq 0) { throw "La versión v$version ya está publicada en $repo. Sube el número de versión primero." }
+# En Windows PowerShell 5.1 el "release not found" de gh por stderr sería un error fatal con Stop
+$ErrorActionPreference = "Continue"
+gh release view "v$version" --repo $repo 2>&1 | Out-Null
+$yaExiste = $LASTEXITCODE -eq 0
+$ErrorActionPreference = "Stop"
+if ($yaExiste) { throw "La versión v$version ya está publicada en $repo. Sube el número de versión primero." }
 
 $instalador = "dist\Arbitros-$version-instalador.exe"
 if (-not (Test-Path $instalador)) { & "$PSScriptRoot\construir.ps1" }
