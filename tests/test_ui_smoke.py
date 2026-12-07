@@ -122,6 +122,23 @@ def test_pantallas_de_acceso(app):
     assert app.page.dialogos
 
 
+def test_pantallas_de_licencia(app):
+    from datetime import datetime
+
+    from arbitros.services.licencias import SUSPENDIDA, EstadoLicencia, Licencia
+
+    app.licencias.activas = True
+    validar_arbol(acceso.pantalla_licencia(app))
+    lic = Licencia("coahuila", ("AAAA-BBBB-CCCC-DDDD",), date(2027, 1, 31), datetime(2027, 1, 1), True,
+                   "Pago pendiente", "ARB1.x.y")
+    validar_arbol(acceso.pantalla_licencia(app, colegios.COAHUILA, EstadoLicencia(SUSPENDIDA, lic)))
+    validar_arbol(acceso.pantalla_colegios(app, [colegios.COAHUILA, colegios.SALTILLO]))
+    app.ir_a_colegios()
+    app.colegio = colegios.SALTILLO
+    app.abrir_colegio(colegios.COAHUILA)  # sin licencia: no abre, muestra la pantalla de licencia
+    assert app.colegio is colegios.SALTILLO
+
+
 @pytest.mark.parametrize("rol_admin", [True, False])
 def test_todas_las_secciones(app, rol_admin):
     if not rol_admin:

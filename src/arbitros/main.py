@@ -20,6 +20,7 @@ def main(page: ft.Page) -> None:
     _configurar_log(raiz)
     app = App(page, raiz)
     app.iniciar()
+    app.verificar_licencias()
     app.buscar_actualizaciones()
 
 

@@ -35,6 +35,7 @@ class Colegio:
     fotos_arbitros: bool = False  # foto de cada árbitro en la imagen del rol
     logo_liga: bool = False  # la imagen del rol lleva el logo de la liga en vez del del colegio
     comprobantes_cobro: bool = False  # foto del comprobante en los pagos de los equipos
+    requiere_licencia: bool = False  # solo se abre con licencia vigente (services/licencias.py)
 
     @property
     def ruta_logo(self) -> Path:
@@ -60,6 +61,7 @@ COAHUILA = Colegio(
     logo="logo.png",
     icono="logo.ico",
     carpeta=None,
+    requiere_licencia=True,  # Árbitros Elite
 )
 
 SALTILLO = Colegio(

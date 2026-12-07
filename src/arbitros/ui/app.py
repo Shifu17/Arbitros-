@@ -29,6 +29,7 @@ from arbitros.services.configuracion import ConfiguracionService
 from arbitros.services.disponibilidad import DisponibilidadService
 from arbitros.services.imagenes import ImagenService
 from arbitros.services.jornadas import JornadaService
+from arbitros.services.licencias import POR_VENCER, LicenciaService
 from arbitros.services.ligas import LigaService
 from arbitros.services.pagos import PagoService
 from arbitros.services.reportes import ReporteService
@@ -53,6 +54,8 @@ class App:
         # Servicios de Flet: deben crearse dentro de main() para registrarse en la página
         self.selector_archivos = ft.FilePicker()
         self.portapapeles = ft.Clipboard()
+        self.licencias = LicenciaService(raiz, REPO_ACTUALIZACIONES)
+        self._en_seleccion = False  # pantalla de colegios o de licencia a la vista
 
     def usar(self, colegio: Colegio, rutas: Rutas, db: Database) -> None:
         """Deja activo el colegio con su base de datos ya migrada y crea sus servicios."""
@@ -91,10 +94,28 @@ class App:
 
         self.usuario = None
         self._aplicar_marca_general()
-        self._mostrar(pantalla_colegios(self))
+        visibles = self.licencias.colegios_visibles()
+        if not visibles:
+            self.ir_a_licencia()
+            return
+        self._en_seleccion = True
+        self._mostrar(pantalla_colegios(self, visibles))
+
+    def ir_a_licencia(self, colegio: Colegio | None = None, estado=None) -> None:
+        from arbitros.ui.vistas.acceso import pantalla_licencia
+
+        self.usuario = None
+        self._aplicar_marca_general()
+        self._en_seleccion = True
+        self._mostrar(pantalla_licencia(self, colegio, estado))
 
     def abrir_colegio(self, colegio: Colegio) -> None:
         """Abre (y migra si hace falta) la base de datos del colegio y va a su login."""
+        licencia = self.licencias.estado(colegio)
+        if not licencia.permitido:
+            log.warning("Acceso a %s bloqueado por licencia: %s", colegio.clave, licencia.estado)
+            self.ir_a_licencia(colegio, licencia)
+            return
         rutas = colegio.rutas(self.raiz)
         try:
             db = Database.desde_archivo(rutas.db)
@@ -130,10 +151,15 @@ class App:
         except Exception:
             # Un respaldo fallido no debe impedir abrir la app
             log.exception("Falló el respaldo automático")
+        self._en_seleccion = False
         if self.auth.hay_usuarios():
             self.ir_a_login()
         else:
             self.ir_a_configuracion_inicial()
+        if licencia.estado == POR_VENCER:
+            from arbitros.ui.comunes import avisar
+
+            avisar(self.page, licencia.explicacion(colegio))
 
     def ir_a_login(self, mensaje: str | None = None) -> None:
         from arbitros.ui.vistas.acceso import pantalla_login
@@ -174,6 +200,31 @@ class App:
         self.ir_a_login("Datos restaurados. Inicia sesión de nuevo.")
         return previo
 
+    # --- Licencias -----------------------------------------------------------
+
+    def verificar_licencias(self) -> None:
+        """Descarga en segundo plano las licencias publicadas (renovaciones y suspensiones)."""
+        if self.licencias.activas:
+            self.page.run_thread(self._verificar_licencias)
+
+    def _verificar_licencias(self) -> None:
+        try:
+            cambios = self.licencias.actualizar_en_linea()
+        except OSError:
+            log.info("Sin conexión para revisar licencias; se usa la guardada")
+            return
+        except Exception:
+            log.exception("Falló la revisión de licencias")
+            return
+        if not cambios:
+            return
+        if self._en_seleccion:
+            self.ir_a_colegios()
+        elif self.colegio is not None and not self.licencias.estado(self.colegio).permitido:
+            # Suspendido mientras se usaba: se cierra la sesión y se muestra el motivo
+            self.ir_a_licencia(self.colegio, self.licencias.estado(self.colegio))
+        self.page.update()
+
     # --- Actualizaciones --------------------------------------------------
 
     def buscar_actualizaciones(self, manual: bool = False) -> None:
@@ -203,11 +254,13 @@ class App:
 
         from arbitros.ui.comunes import ANCHO_DIALOGO
 
+        # En la app instalada la actualización es obligatoria y empieza sola: no hay "Más tarde".
+        # Si la descarga falla se puede cerrar el aviso y se reintenta en el siguiente arranque.
+        instalable = es_instalada()
         barra = ft.ProgressBar(value=0, visible=False, color=ft.Colors.PRIMARY)
         estado = ft.Text("", size=12, color=ft.Colors.ON_SURFACE_VARIANT)
-        boton_luego = ft.TextButton("Más tarde", on_click=lambda _: self.page.pop_dialog())
-        boton_ok = ft.FilledButton("Actualizar ahora", icon=ft.Icons.SYSTEM_UPDATE)
-        instalable = es_instalada()
+        boton_luego = ft.TextButton("Cerrar", on_click=lambda _: self.page.pop_dialog(), visible=not instalable)
+        boton_ok = ft.FilledButton("Reintentar", icon=ft.Icons.SYSTEM_UPDATE, visible=False)
 
         def progreso(fraccion: float) -> None:
             barra.value = fraccion
@@ -227,8 +280,9 @@ class App:
                     self.page.update()
                     self.respaldos.crear(prefijo=PREFIJO_ACTUALIZACION)
             except ErrorActualizacion as e:
-                estado.value = str(e)
+                estado.value = f"{e} Se volverá a intentar la próxima vez que abras la app."
                 boton_ok.disabled = boton_luego.disabled = False
+                boton_ok.visible = boton_luego.visible = True
                 barra.visible = False
                 self.page.update()
                 return
@@ -240,8 +294,8 @@ class App:
 
         boton_ok.on_click = lambda _: self.page.run_thread(actualizar)
         contenido = [
-            ft.Text(f"Tienes la versión {__version__}. La actualización conserva todos tus datos "
-                    "(antes se hace un respaldo)."),
+            ft.Text(f"Tienes la versión {__version__}. Se instalará automáticamente y conserva todos tus "
+                    "datos (antes se hace un respaldo)."),
         ]
         if info.notas:
             contenido.append(ft.Container(
@@ -250,15 +304,17 @@ class App:
         if not instalable:
             contenido.append(ft.Text("Estás usando la versión de desarrollo: instala con el .exe para "
                                      "actualizar automáticamente.", color=ft.Colors.ON_SURFACE_VARIANT, size=12))
-            boton_ok.visible = False
         contenido += [barra, estado]
         self.page.show_dialog(ft.AlertDialog(
             modal=True,
             icon=ft.Icon(ft.Icons.SYSTEM_UPDATE, color=ft.Colors.PRIMARY),
-            title=ft.Text(f"Nueva versión {info.version} disponible"),
+            title=ft.Text(f"Actualizando a la versión {info.version}" if instalable
+                          else f"Nueva versión {info.version} disponible"),
             content=ft.Column(contenido, tight=True, spacing=12, width=ANCHO_DIALOGO + 60),
             actions=[boton_luego, boton_ok],
         ))
+        if instalable:
+            self.page.run_thread(actualizar)
 
     async def _cerrar_para_actualizar(self) -> None:
         # Se le da un momento al instalador para arrancar; él mismo cierra lo que quede abierto

@@ -9,6 +9,7 @@ from arbitros.colegios import COLEGIOS, Colegio
 from arbitros.config import APP_NOMBRE
 from arbitros.ui import tema
 from arbitros.services.errores import ErrorAutenticacion, ErrorValidacion
+from arbitros.services.licencias import EstadoLicencia
 from arbitros.ui.comunes import ANCHO_DIALOGO, avisar, campo_password, mostrar_errores
 
 ANCHO_TARJETA = 420
@@ -61,10 +62,134 @@ def _marco(titulo: str, subtitulo: str, controles: list[ft.Control], app=None) -
     )
 
 
-def pantalla_colegios(app) -> ft.Control:
-    """Primera pantalla: cada colegio con su logo y colores; al elegirlo se abre su login."""
+def _fondo_general(controles: list[ft.Control]) -> ft.Control:
+    """Pantalla con la marca general de la app (sin colegio elegido)."""
+    return ft.Container(
+        ft.Column(
+            [*controles, ft.Container(height=12),
+             ft.Text(f"{APP_NOMBRE} · versión {__version__}", size=12, color=tema.TEXTO_MENU)],
+            horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+            tight=True,
+            scroll=ft.ScrollMode.AUTO,
+        ),
+        alignment=ft.Alignment.CENTER,
+        expand=True,
+        padding=24,
+        bgcolor=FONDO_COLEGIOS,
+    )
+
+
+def pantalla_licencia(app, colegio: Colegio | None = None, estado: EstadoLicencia | None = None) -> ft.Control:
+    """Activar una licencia, o explicar por qué un colegio está bloqueado (vencida, suspendida...)."""
+    lic = app.licencias
+    bloqueado = colegio is not None and estado is not None and not estado.permitido
+    if bloqueado:
+        assert colegio is not None and estado is not None
+        titulo = "Acceso suspendido"
+        texto = estado.explicacion(colegio)
+        detalle = ("Tus datos están guardados y no se borran: vuelven a estar disponibles en cuanto se "
+                   "renueve la licencia. Comunícate con el administrador del sistema.")
+    else:
+        titulo = "Activa tu licencia"
+        texto = "Esta computadora todavía no tiene licencia para usar la app."
+        detalle = ("Envía el código de esta computadora al administrador del sistema. Cuando te avise, "
+                   "presiona «Buscar mi licencia» (necesitas internet) o pega el código de licencia que te mande.")
+    codigo = ft.TextField(label="Código de licencia (opcional)", prefix_icon=ft.Icons.KEY, multiline=True,
+                          min_lines=1, max_lines=4, text_size=12)
+    error = _mensaje_error()
+    buscar = ft.FilledButton("Buscar mi licencia en línea", icon=ft.Icons.CLOUD_DOWNLOAD, width=ANCHO_TARJETA)
+    progreso = ft.ProgressBar(visible=False, color=ft.Colors.PRIMARY)
+
+    async def copiar(_):
+        await app.portapapeles.set(lic.equipo)
+        avisar(app.page, "Código de equipo copiado.")
+
+    def activar(_):
+        _mostrar_error(error, None)
+        try:
+            nueva = lic.instalar(codigo.value or "")
+        except ErrorValidacion as e:
+            _mostrar_error(error, e.mensaje)
+            app.page.update()
+            return
+        app.ir_a_colegios()
+        avisar(app.page, f"Licencia guardada (vence el {nueva.vence.strftime('%d/%m/%Y')}).")
+
+    def descargar() -> None:
+        try:
+            cambios = lic.actualizar_en_linea()
+        except OSError:
+            cambios = None
+        progreso.visible = False
+        buscar.disabled = False
+        if cambios is None:
+            _mostrar_error(error, "No se pudo consultar. Revisa tu conexión a internet.")
+            app.page.update()
+        elif not cambios:
+            _mostrar_error(error, "Todavía no hay una licencia nueva para esta computadora.")
+            app.page.update()
+        else:
+            app.ir_a_colegios()
+            avisar(app.page, "Licencia actualizada.")
+
+    def al_buscar(_):
+        _mostrar_error(error, None)
+        progreso.visible = True
+        buscar.disabled = True
+        app.page.update()
+        app.page.run_thread(descargar)
+
+    buscar.on_click = al_buscar
+    controles = [
+        ft.Text(texto, text_align=ft.TextAlign.CENTER, weight=ft.FontWeight.W_600),
+        ft.Text(detalle, color=ft.Colors.ON_SURFACE_VARIANT, text_align=ft.TextAlign.CENTER, size=13),
+        ft.Text("Código de esta computadora", size=12, color=ft.Colors.ON_SURFACE_VARIANT),
+        ft.Container(
+            ft.Text(lic.equipo, size=22, weight=ft.FontWeight.BOLD, font_family="Consolas", selectable=True),
+            bgcolor=ft.Colors.SURFACE_CONTAINER_HIGHEST, border_radius=8, padding=12, alignment=ft.Alignment.CENTER,
+        ),
+        ft.OutlinedButton("Copiar código de equipo", icon=ft.Icons.CONTENT_COPY, on_click=copiar),
+        ft.Divider(),
+        buscar,
+        progreso,
+        codigo,
+        ft.OutlinedButton("Activar con este código", icon=ft.Icons.VERIFIED, on_click=activar, width=ANCHO_TARJETA),
+        error,
+    ]
+    if lic.colegios_visibles():
+        controles.append(ft.TextButton("Volver a elegir colegio", icon=ft.Icons.ARROW_BACK,
+                                       on_click=lambda _: app.ir_a_colegios()))
+    tarjeta = ft.Card(
+        ft.Container(
+            ft.Column(controles, horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=12, tight=True),
+            padding=32, width=ANCHO_TARJETA + 60,
+        ),
+        elevation=4,
+    )
+    cabecera = tema.logo(110, colegio) if colegio else tema.logo_app(96)
+    return _fondo_general([
+        cabecera,
+        ft.Text(titulo, size=26, weight=ft.FontWeight.BOLD, color="#FFFFFF"),
+        ft.Container(height=8),
+        tarjeta,
+    ])
+
+
+def pantalla_colegios(app, visibles: list[Colegio] | None = None) -> ft.Control:
+    """Primera pantalla: cada colegio con su logo y colores; al elegirlo se abre su login.
+
+    Solo aparecen los colegios para los que esta computadora tiene licencia.
+    """
+    visibles = list(COLEGIOS) if visibles is None else visibles
 
     def tarjeta(c: Colegio) -> ft.Control:
+        estado = app.licencias.estado(c)
+        aviso = []
+        if not estado.permitido:
+            aviso = [ft.Container(
+                ft.Text("Acceso suspendido", size=12, weight=ft.FontWeight.BOLD, color=tema.PELIGRO_TEXTO),
+                bgcolor=tema.PELIGRO_FONDO, border_radius=12, padding=ft.Padding.symmetric(horizontal=10, vertical=4),
+            )]
         return ft.Container(
             ft.Column(
                 [
@@ -74,6 +199,7 @@ def pantalla_colegios(app) -> ft.Control:
                     ft.Text(c.subtitulo, size=15, weight=ft.FontWeight.W_600, color=c.acento,
                             text_align=ft.TextAlign.CENTER),
                     tema.franja(4, 120, c),
+                    *aviso,
                 ],
                 horizontal_alignment=ft.CrossAxisAlignment.CENTER,
                 spacing=8,
@@ -91,26 +217,18 @@ def pantalla_colegios(app) -> ft.Control:
             on_click=lambda _, c=c: app.abrir_colegio(c),
         )
 
-    return ft.Container(
-        ft.Column(
-            [
-                tema.logo_app(96),
-                ft.Text("Elige tu colegio", size=26, weight=ft.FontWeight.BOLD, color="#FFFFFF"),
-                ft.Container(height=12),
-                ft.Row([tarjeta(c) for c in COLEGIOS], wrap=True, spacing=24, run_spacing=24,
-                       alignment=ft.MainAxisAlignment.CENTER),
-                ft.Container(height=12),
-                ft.Text(f"{APP_NOMBRE} · versión {__version__}", size=12, color=tema.TEXTO_MENU),
-            ],
-            horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-            tight=True,
-            scroll=ft.ScrollMode.AUTO,
-        ),
-        alignment=ft.Alignment.CENTER,
-        expand=True,
-        padding=24,
-        bgcolor=FONDO_COLEGIOS,
-    )
+    controles = [
+        tema.logo_app(96),
+        ft.Text("Elige tu colegio", size=26, weight=ft.FontWeight.BOLD, color="#FFFFFF"),
+        ft.Container(height=12),
+        ft.Row([tarjeta(c) for c in visibles], wrap=True, spacing=24, run_spacing=24,
+               alignment=ft.MainAxisAlignment.CENTER),
+    ]
+    if app.licencias.activas:
+        controles.append(ft.TextButton("Licencia y código de esta computadora", icon=ft.Icons.KEY,
+                                       style=ft.ButtonStyle(color=tema.TEXTO_MENU),
+                                       on_click=lambda _: app.ir_a_licencia()))
+    return _fondo_general(controles)
 
 
 def _mensaje_error() -> ft.Text:
